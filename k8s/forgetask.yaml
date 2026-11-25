@@ -112,7 +112,7 @@ spec:
               mountPath: "/mnt/secrets-store"
               readOnly: true
           resources:
-            requests: { cpu: "250m", memory: "512Mi" }
+            requests: { cpu: "100m", memory: "512Mi" }
             limits: { cpu: "500m", memory: "1Gi" }
           readinessProbe:
             httpGet: { path: /health, port: 8080 }
