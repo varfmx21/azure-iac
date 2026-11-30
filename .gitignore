@@ -4,3 +4,11 @@
 tfplan
 *.zip
 .env
+**/.terraform/
+*.tfplan
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
