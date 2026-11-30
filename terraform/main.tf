@@ -50,11 +50,12 @@ resource "azurerm_container_registry" "acr" {
 # 4) AKS cluster (the OKE): Free tier (no control-plane fee, no SLA), public API endpoint,
 #    Azure CNI in the flat subnet, no network policy (no pod microsegmentation yet).
 resource "azurerm_kubernetes_cluster" "aks" {
-  name                = "aks-${var.name_prefix}-baseline"
-  location            = azurerm_resource_group.rg.location
-  resource_group_name = azurerm_resource_group.rg.name
-  dns_prefix          = "${var.name_prefix}-baseline"
-  sku_tier            = "Free"
+  name                 = "aks-${var.name_prefix}-baseline"
+  location             = azurerm_resource_group.rg.location
+  resource_group_name  = azurerm_resource_group.rg.name
+  dns_prefix           = "${var.name_prefix}-baseline"
+  sku_tier             = "Free"
+  azure_policy_enabled = true
 
   default_node_pool {
     name           = "system"
@@ -62,6 +63,13 @@ resource "azurerm_kubernetes_cluster" "aks" {
     vm_size        = var.node_vm_size
     vnet_subnet_id = azurerm_subnet.aks.id
     zones          = length(var.zones) > 0 ? var.zones : null
+
+    upgrade_settings {
+      drain_timeout_in_minutes      = 0
+      max_surge                     = "10%"
+      node_soak_duration_in_minutes = 0
+    }
+
   }
 
   identity {
@@ -77,11 +85,11 @@ resource "azurerm_kubernetes_cluster" "aks" {
   oidc_issuer_enabled       = true
   workload_identity_enabled = true
   key_vault_secrets_provider {
-    secret_rotation_enabled = true 
+    secret_rotation_enabled = true
   }
 
   node_provisioning_profile {
-    mode = "Manual" 
+    mode = "Manual"
   }
 }
 
@@ -94,16 +102,22 @@ resource "azurerm_role_assignment" "aks_acr_pull" {
 }
 
 resource "azurerm_key_vault" "kv" {
-  name = "kv-${var.name_prefix}-secrets"
-  location = azurerm_resource_group.rg.location
+  name                = "kv-${var.name_prefix}-secrets"
+  location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
 
   tenant_id = data.azurerm_client_config.current.tenant_id
-  sku_name = "standard"
+  sku_name  = "standard"
 
-  rbac_authorization_enabled = true
-  purge_protection_enabled = true
-  soft_delete_retention_days = 7
+  rbac_authorization_enabled    = true
+  purge_protection_enabled      = true
+  soft_delete_retention_days    = 7
+  public_network_access_enabled = false
+
+  network_acls {
+    default_action = "Deny"
+    bypass         = "None"
+  }
 }
 
 resource "azurerm_user_assigned_identity" "workload_identity" {
@@ -119,9 +133,9 @@ resource "azurerm_role_assignment" "kv_secrets_user" {
 }
 
 resource "azurerm_federated_identity_credential" "federated_credential" {
-  name                = "fic-${var.name_prefix}-forgetask-sa"
-  audience            = ["api://AzureADTokenExchange"]
-  issuer              = azurerm_kubernetes_cluster.aks.oidc_issuer_url
+  name                      = "fic-${var.name_prefix}-forgetask-sa"
+  audience                  = ["api://AzureADTokenExchange"]
+  issuer                    = azurerm_kubernetes_cluster.aks.oidc_issuer_url
   user_assigned_identity_id = azurerm_user_assigned_identity.workload_identity.id
-  subject             = "system:serviceaccount:forgetask:forgetask-sa"
+  subject                   = "system:serviceaccount:forgetask:forgetask-sa"
 } 

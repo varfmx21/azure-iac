@@ -16,7 +16,7 @@ resource "azurerm_postgresql_flexible_server" "db" {
   sku_name                      = "B_Standard_B1ms"
   storage_mb                    = 32768
   backup_retention_days         = 7
-  public_network_access_enabled = true
+  public_network_access_enabled = false
 
   lifecycle {
     ignore_changes = [zone]
@@ -29,13 +29,4 @@ resource "azurerm_postgresql_flexible_server_database" "app" {
   server_id = azurerm_postgresql_flexible_server.db.id
   charset   = "UTF8"
   collation = "en_US.utf8"
-}
-
-# 8) Firewall rule 0.0.0.0 - 0.0.0.0 = "allow Azure services": lets the AKS pods reach the server.
-#    Convenient and too open: a deliberate baseline weakness to harden later.
-resource "azurerm_postgresql_flexible_server_firewall_rule" "allow_azure" {
-  name             = "allow-azure-services"
-  server_id        = azurerm_postgresql_flexible_server.db.id
-  start_ip_address = "0.0.0.0"
-  end_ip_address   = "0.0.0.0"
 }
