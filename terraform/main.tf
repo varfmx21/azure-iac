@@ -78,6 +78,8 @@ resource "azurerm_kubernetes_cluster" "aks" {
 
   network_profile {
     network_plugin = "azure"
+    network_data_plane = "cilium"
+    network_policy     = "cilium"
     service_cidr   = "10.20.0.0/16"
     dns_service_ip = "10.20.0.10"
   }
