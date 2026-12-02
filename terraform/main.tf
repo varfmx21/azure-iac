@@ -47,8 +47,6 @@ resource "azurerm_container_registry" "acr" {
   admin_enabled       = false
 }
 
-# 4) AKS cluster (the OKE): Free tier (no control-plane fee, no SLA), public API endpoint,
-#    Azure CNI in the flat subnet, no network policy (no pod microsegmentation yet).
 resource "azurerm_kubernetes_cluster" "aks" {
   name                 = "aks-${var.name_prefix}-baseline"
   location             = azurerm_resource_group.rg.location
@@ -77,11 +75,11 @@ resource "azurerm_kubernetes_cluster" "aks" {
   }
 
   network_profile {
-    network_plugin = "azure"
+    network_plugin     = "azure"
     network_data_plane = "cilium"
     network_policy     = "cilium"
-    service_cidr   = "10.20.0.0/16"
-    dns_service_ip = "10.20.0.10"
+    service_cidr       = "10.20.0.0/16"
+    dns_service_ip     = "10.20.0.10"
   }
 
   oidc_issuer_enabled       = true
@@ -92,6 +90,10 @@ resource "azurerm_kubernetes_cluster" "aks" {
 
   node_provisioning_profile {
     mode = "Manual"
+  }
+
+  ingress_application_gateway {
+    gateway_id = azurerm_application_gateway.waf.id
   }
 }
 

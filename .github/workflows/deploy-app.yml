@@ -127,14 +127,26 @@ jobs:
         run: |
           kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 
-      - name: Install ingress-nginx (public entry point)
+      - name: Verify Application Gateway integration
         run: |
-          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
-          helm repo update
-          helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
-            --namespace ingress-nginx --create-namespace \
-            --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
-            --wait
+          ENABLED=$(az aks show \
+            -g "$RG" \
+            -n "$AKS" \
+            --query addonProfiles.ingressApplicationGateway.enabled \
+            -o tsv)
+
+          test "$ENABLED" = "true"
+
+          APP_HOST=$(az network public-ip show \
+            -g "$RG" \
+            -n pip-forgetask-waf \
+            --query dnsSettings.fqdn -o tsv)
+
+          test -n "$APP_HOST"
+          echo "APP_HOST=$APP_HOST" >> "$GITHUB_ENV"
+
+          kubectl get secret forgetask-tls \
+            -n "$NAMESPACE"
 
       - name: Apply application network policies
         run: |
@@ -148,15 +160,12 @@ jobs:
       - name: Deploy workloads
         run: |
           for f in forgetask forgetask-frontend ingress; do
-            envsubst '${ACR_LOGIN_SERVER} ${IMAGE_TAG}' < iac/k8s/$f.yaml | kubectl -n "$NAMESPACE" apply -f -
+            envsubst '${ACR_LOGIN_SERVER} ${IMAGE_TAG} ${APP_HOST}' < iac/k8s/$f.yaml | kubectl -n "$NAMESPACE" apply -f -
           done
           kubectl -n "$NAMESPACE" rollout status deployment/forgetask-deployment --timeout=300s
           kubectl -n "$NAMESPACE" rollout status deployment/forgetask-frontend-deployment --timeout=180s
 
-      - name: Show public URL
+      - name: Show secure application URL
         run: |
-          for i in $(seq 1 30); do
-            IP=$(kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-            [ -n "$IP" ] && break; sleep 10
-          done
-          echo "### Public URL: http://$IP" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "### Application URL: https://$APP_HOST" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
