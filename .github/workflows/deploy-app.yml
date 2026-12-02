@@ -136,6 +136,15 @@ jobs:
             --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
             --wait
 
+      - name: Apply application network policies
+        run: |
+          DATAPLANE=$(az aks show -g "$RG" -n "$AKS" --query networkProfile.networkDataplane -o tsv)
+          POLICY=$(az aks show -g "$RG" -n "$AKS" --query networkProfile.networkPolicy -o tsv)
+          test "$DATAPLANE" = "cilium"
+          test "$POLICY" = "cilium"
+          kubectl apply -f iac/k8s/network-policies.yaml
+
+
       - name: Deploy workloads
         run: |
           for f in forgetask forgetask-frontend ingress; do
