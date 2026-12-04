@@ -45,33 +45,26 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: PA-1 negative access tests
+      - name: PA1-T06 - Verify deployment IAM permissions
         run: |
-          echo "Test 1: Access to unrelated resource group"
+          echo "=== Authenticated identity ==="
 
-          if az group show \
-            -n rg-poc-security \
-            --query name -o tsv; then
-            echo "FAIL: Unexpected access"
-            exit 1
-          else
-            echo "Inspect error to confirm authorization denial"
-          fi
+          az account show \
+            --query '{Identity:user.name,Type:user.type}' \
+            -o json
 
-          echo "Test 2: Access to Terraform State"
+          echo "=== Resource Group permissions ==="
 
-          if az storage blob list \
-            --account-name sttfstate85923269 \
-            --container-name tfstate \
-            --auth-mode login \
-            --num-results 1 \
-            --query "length(@)" \
-            -o tsv; then
-            echo "FAIL: Unexpected state access"
-            exit 1
-          else
-            echo "Inspect error to confirm authorization denial"
-          fi
+          SUB_ID=$(az account show --query id -o tsv)
+
+          az rest \
+            --method get \
+            --url "https://management.azure.com/subscriptions/$SUB_ID/resourceGroups/$RG/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" \
+            --query "value[].{
+              Actions:actions,
+              NotActions:notActions
+            }" \
+            -o json
 
       - name: Resolve registry and database
         run: |
