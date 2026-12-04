@@ -186,6 +186,19 @@ Inspect the old service principal's remaining role assignments, confirm no activ
 
 then i run this same command inside the cicd to show the permissions
 
+![cicd output](image-50.png)
+
+we can see the audit to the id-forgetask-gha-deploy, only this resource group have the read access.
+
+## delete
+
+![show asignations before](image-51.png)
+Role                           Scope                                                                                                                                                  AssignmentID
+-----------------------------  -----------------------------------------------------------------------------------------------------------------------------------------------------  --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Contributor                    /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985                                                                                                    /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985/providers/Microsoft.Authorization/roleAssignments/fba4c10c-8325-4666-8318-b08192f4efda
+User Access Administrator      /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985                                                                                                    /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985/providers/Microsoft.Authorization/roleAssignments/5177f080-0d85-4583-b962-358d5793ff01
+Storage Blob Data Contributor  /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985/resourceGroups/rg-forgetask-tfstate/providers/Microsoft.Storage/storageAccounts/sttfstate85923269  /subscriptions/50f61f7d-a424-49e8-90f6-2c2c6c79c985/resourceGroups/rg-forgetask-tfstate/providers/Microsoft.Storage/storageAccounts/sttfstate85923269/providers/Microsoft.Authorization/roleAssignments/5e04cb5a-243a-48a5-b804-efc83d20316a
+
 
 
 ## 8. Validation summary
