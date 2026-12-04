@@ -3,432 +3,309 @@
 **Project:** ForgeTask — Security Engineering (Yellow Team), Fontys AV-CSP  
 **Benchmark:** Microsoft Cloud Security Benchmark v2 (preview)  
 **Related BoK risks:** R-01 and R-09 (web application threats)  
-**Status:** Design selected; implementation and validation pending  
-**Implementation branch:** `security/ns-6` (proposed)  
-**Actual time spent:** Pending (research, implementation and troubleshooting; record actual time)
+**Status:** Implemented within the selected lab scope; validation limitations documented  
+**Implementation branch:** `security/ns-6`  
+**Actual time spent:** 6 hours (research, implementation and troubleshooting)
 
 ## 1. Problem
 
-After implementing NS-2 and NS-1, PostgreSQL and Key Vault are protected by private connectivity and the application pods have restricted network flows. However, the public entry point of ForgeTask is still an ingress-nginx controller behind an Azure Load Balancer. Its existing ingress configuration exposes `/` and `/api` over HTTP. There is no WAF policy in front of those routes.
+After implementing NS-2 and NS-1, I protected PostgreSQL and Key Vault with private connectivity and restricted the network flows between the application workloads. However, the public entry point of ForgeTask was still an ingress-nginx controller behind an Azure Load Balancer. Both the frontend (`/`) and the API (`/api`) were reachable over HTTP without a WAF.
 
-An NSG and a Kubernetes NetworkPolicy can restrict network connections, but they cannot distinguish a legitimate HTTP request from one containing a SQL injection or XSS pattern. My objective is to inspect requests before they reach the frontend or backend, protect credentials in transit from the client, and remove the previous public ingress path so the WAF cannot be bypassed through it.
+The problem is that an NSG or a Kubernetes NetworkPolicy can filter traffic based on IP addresses, ports and workload selectors, but cannot distinguish a normal HTTP request from one containing a SQL injection or XSS pattern. Both requests can use the same allowed network connection.
+
+My objective for NS-6 was to inspect web requests before they reach ForgeTask, encrypt the client connection, and replace the old public entry point to reduce the possibility of bypassing the WAF. This complements the previous network controls rather than replacing them.
 
 ## 2. Decision
 
 | Alternative | Trade-off | Decision |
 |---|---|---|
-| Keep ingress-nginx and add another proxy | Fewer initial changes, but retains a retired ingress component and a potential bypass path | Not selected |
-| Azure Front Door Premium with WAF | Managed WAF and global edge delivery; additional origin-protection design and recurring cost | Not selected for this regional lab |
-| Application Gateway for Containers with WAF | Kubernetes-native alternative; requires a different integration and regional/cost review | Deferred |
-| Azure Application Gateway WAF_v2 with AGIC | Managed regional WAF, direct routing to AKS pods, existing VNet and CNI can be reused; recurring gateway cost | Selected, subject to quota and deployment validation |
+| Keep ingress-nginx and add another proxy | Fewer initial changes, but retains a retired ingress component and a possible bypass path | Not selected |
+| Azure Front Door Premium with WAF | Global edge protection, additional origin-protection design and recurring cost | Not selected for my regional lab |
+| Application Gateway for Containers with WAF | Kubernetes-native alternative requiring a different integration and regional/cost review | Deferred |
+| Azure Application Gateway WAF_v2 with AGIC | Regional managed WAF, integration with the existing VNet and AKS, recurring gateway cost | Selected |
 
-I selected Application Gateway WAF_v2 because it fits the architecture from my BoK and the existing VNet in Denmark East. AGIC (Application Gateway Ingress Controller) can configure the gateway from Kubernetes Ingress resources, instead of using fixed backend pod IP addresses that can change after a deployment. This also allows me to retire ingress-nginx, which the Kubernetes project retired in March 2026.
+I selected Application Gateway WAF_v2 because it fits the architecture proposed in my BoK and allows me to reuse my existing Azure CNI environment in Denmark East. AGIC (Application Gateway Ingress Controller) observes Kubernetes Ingress resources and updates the gateway routing when application endpoints change. This avoids manually configuring backend pod IP addresses, which can change during a deployment.
 
-For the lab I will use a small autoscaling range and stop the gateway outside testing sessions. A minimum instance count of zero does not eliminate its fixed hourly cost. I will check the current regional price and remaining Azure for Students credits before deployment. No additional Microsoft Entra directory is required; AGIC uses an Azure managed identity, subject to the permissions available in the Fontys subscription.
+Another reason to replace ingress-nginx is that the community project was retired in March 2026. Keeping an unmaintained ingress component would introduce an additional security concern.
+
+For the WAF rules I selected Microsoft Default Rule Set (DRS) 2.2, starting with Detection mode and then moving to Prevention. I also intended to implement a custom login rate-limit rule, but the Azure deployment rejected that configuration in my region. I describe this limitation in section 6.
+
+Because I use Azure for Students, I chose to operate the gateway during lab and testing sessions rather than keep it running continuously. Stopping it when it is not needed is my operational cost-control strategy; the public IP, logs and other independent resources may still generate charges. I did not need to move my subscription to a different Entra directory for this design.
 
 ## 3. MCSB v2 mapping
 
-| Requirement | Selected implementation | Status |
+| Requirement | Implementation | Status |
 |---|---|---|
-| NS-6.1 — Select an Azure WAF service | Application Gateway WAF_v2 | Pending |
-| NS-6.1 — Configure appropriate rules | Microsoft DRS 2.2 and a login rate-limit custom rule | Pending |
-| NS-6.1 — Configure policy mode | Detection for tuning, then Prevention | Pending |
-| NS-6.1 — Associate policy with endpoint | Gateway-wide WAF policy and removal of the old public ingress | Pending |
-| Complementary protection | Client-side TLS, HTTP redirect and preserved NS-1/NS-2 controls | Pending |
-| Complementary monitoring | WAF and access logs in Log Analytics | Pending |
+| NS-6.1 — Select an Azure WAF service | Application Gateway WAF_v2 | Implemented |
+| NS-6.1 — Configure appropriate rules | Microsoft DRS 2.2 | Implemented and tested for selected SQLi and XSS patterns |
+| NS-6.1 — Configure appropriate rules (custom) | Login rate limiting | Deferred after deployment restriction |
+| NS-6.1 — Configure policy mode | Detection followed by Prevention | Validated |
+| NS-6.1 — Associate policy with endpoint | Gateway WAF policy and migration away from the old ingress | Implemented; see bypass test scope |
+| Complementary protection | TLS at the public gateway and HTTP redirect | Validated using a lab CA |
+| Complementary monitoring | WAF and access logs in Log Analytics | WAF events evidenced; supports later logging controls |
 
-DRS 2.2 is selected as a current Microsoft-managed rule set. The initial custom rate threshold is a lab design decision, not a measured production limit. Bot Manager rules, broader DDoS protection and advanced tuning are deferred unless the tests or risk assessment indicate a need.
+The main WAF objective was achieved for the tested requests. This does not mean that every possible WAF feature has been implemented or that the environment is fully compliant with MCSB v2.
 
 ## 4. Target Design
-![architecture diagram](image-41.png)
 
-The gateway requires its own subnet. I selected `10.10.3.0/24` because it does not overlap the existing AKS and private endpoint subnets and matches Microsoft's recommended sizing for Application Gateway v2. The gateway is a Layer 7 reverse proxy, not a Private Endpoint. The two PaaS resources remain protected by the NSG created during NS-1.
+![Target architecture for NS-6](image-41.png)
 
-| Source | Destination | Protocol / port | Target action |
+*Figure 1 — Target architecture showing the Application Gateway WAF in the ForgeTask environment.*
+
+I selected a dedicated subnet (`10.10.3.0/24`) for Application Gateway. This range does not overlap the AKS subnet (`10.10.1.0/24`) or the private endpoint subnet (`10.10.2.0/27`) and follows the recommended sizing for Application Gateway v2.
+
+The gateway acts as a Layer 7 reverse proxy. It receives the public HTTP/HTTPS requests and routes them to the Next.js frontend or Spring Boot backend. AGIC manages the Kubernetes-related routing configuration. PostgreSQL and Key Vault continue to use their existing Private Endpoints and the NSG created during NS-1.
+
+| Source | Destination | Protocol / port | Intended action |
 |---|---|---|---|
 | Client | Application Gateway | HTTPS 443 | Inspect and allow legitimate requests |
-| Client | Application Gateway | HTTP 80 | Redirect to HTTPS; no credentials over HTTP |
+| Client | Application Gateway | HTTP 80 | Redirect to HTTPS |
 | Application Gateway subnet | Frontend | HTTP 3000 | Allow through NetworkPolicy |
 | Application Gateway subnet | Backend | HTTP 8080 | Allow through NetworkPolicy |
 | Frontend | Backend | HTTP 8080 | Preserve NS-1 allow rule |
 | Backend | PostgreSQL PE | TCP 5432 | Preserve NS-1/NS-2 allow rule |
 | Node-side CSI provider | Key Vault PE | HTTPS 443 | Preserve existing path and identity |
 | Internet | Old NGINX endpoint / direct application service | Any | Remove public bypass |
-| Application Gateway subnet | Private endpoint subnet | TCP 5432 / 443 | Denied by existing PE NSG |
+| Application Gateway subnet | Private endpoint subnet | TCP 5432 / 443 | Deny under the existing PE NSG |
 
-TLS terminates at the gateway so the WAF can inspect the HTTP request. The internal gateway-to-pod connections remain HTTP for this iteration; end-to-end TLS is not claimed. A short-lived lab certificate trusted explicitly by the testing client is acceptable for controlled tests only. A publicly trusted certificate and a renewal procedure are necessary for normal external users.
+TLS terminates at the gateway. This allows the WAF to inspect the HTTP request after decryption. In this iteration the internal connections from the gateway to the pods remain HTTP. Therefore, I am not claiming end-to-end TLS. The table describes the intended traffic flows; not every flow was independently retested in this iteration.
 
 ## 5. Validation Plan
 
-| ID | Test | Expected outcome | Actual / evidence |
-|---|---|---|---|
-| NS6-T01 | Baseline: inspect ingress, services and old public entry | Existing HTTP route; no WAF in the baseline | Pending |
-| NS6-T02 | Gateway provisioning, WAF association, AGIC and backend health | Gateway succeeded; both backend pools healthy; policy enabled | Pending |
-| NS6-T03 | Client TLS, HTTP redirect and routing | Certificate/hostname verified; redirect to HTTPS; legitimate frontend and API flows | Pending |
-| NS6-T04 | Detection mode with harmless SQLi/XSS marker requests | Rule matches visible in firewall logs; no WAF block in Detection | Pending |
-| NS6-T05 | Prevention mode with same marker requests and a benign control | Malicious patterns blocked and correlated to WAF logs; benign request allowed | Pending |
-| NS6-T06 | Login rate-limit custom rule | Excess controlled test requests blocked and matching custom rule logged | Pending |
-| NS6-T07 | Bypass test | Old public IP no longer serves ForgeTask; no alternative public application LoadBalancer/NodePort | Pending |
-| NS6-T09 | IaC and deployment workflow | No unexpected drift; deployment does not recreate NGINX; HTTPS route preserved | Pending |
+I used positive and negative tests to compare the original environment with the protected environment. The main idea was to verify that legitimate traffic still works and that the WAF can identify and block selected malicious request patterns.
+
+| ID | Test | Expected outcome |
+|---|---|---|
+| NS6-T01 | Baseline ingress and services | Original public HTTP route identified |
+| NS6-T02 | Gateway provisioning, WAF policy, AGIC and backend health | Gateway and policy enabled; controller working; backends healthy |
+| NS6-T03 | Client TLS, HTTP redirect and routing | Certificate and hostname verified; HTTPS route responds |
+| NS6-T04 | Detection mode | Rule matches logged without WAF blocking |
+| NS6-T05 | Prevention mode | Selected markers blocked; benign control allowed; logs correlated |
+| NS6-T06 | Login rate limiting | Excess requests blocked by the custom rule |
+| NS6-T07 | WAF bypass | Old public IP no longer serves ForgeTask; no alternative public application route |
+| NS6-T08 | Full functional regression | Signup, login, logout, CSI and NS-1/NS-2 controls verified |
+| NS6-T09 | IaC and deployment workflow | Successful deployment; secure route preserved; no unexpected Terraform drift |
+
+Due to the available time and the regional restriction, I did not complete every planned test. I kept the original test identifiers and recorded the actual coverage in section 8 instead of treating untested cases as passed.
 
 ## 6. Implementation and evidence
 
-### 6.1 AS-IS analysis
+### 6.1 NS6-T01 — AS-IS analysis
 
-I will record the original public ingress IP, ingress class, application services and current NetworkPolicies before changing the infrastructure. I will use this as a reference to verify that the previous public route is removed after the migration.
+![Original ingress, services, network policies and Helm resources](image-31.png)
 
-Evidence: ![baseline screenshot](image-31.png)
+*Figure 2 — Baseline of the public ingress and existing Kubernetes controls.*
 
-with this we can see we have a "ingress-nginx-controller" with the external ip "9.205.172.118".  we have our 4 policies in the kubernetes with cilium and the helm resources installed, a ingress-nginx without protection with WAF. 
+Before changing the infrastructure, I inspected my Kubernetes Ingress, Services, NetworkPolicies and Helm releases. The output shows the `ingress-nginx-controller` with the external IP `9.205.172.118`. I could also see the four NetworkPolicies implemented during NS-1 and the existing ingress-nginx Helm installation.
 
-In this baseline only we have the Azure Load Balancer.
+This was my reference for the migration. The old public path used an Azure Load Balancer and ingress-nginx but did not have a WAF inspecting the requests. Having the IP recorded also allowed me to test the previous entry point after migrating to Application Gateway.
 
+### 6.2 NS6-T02 — Application Gateway and WAF policy
 
-### 6.2 Application Gateway and WAF policy
+I used `terraform/web-application-firewall.tf` for the new infrastructure. The design includes the dedicated subnet, a Standard static public IP with a DNS label, Application Gateway WAF_v2, a WAF policy, Log Analytics and diagnostic settings.
 
-The planned Terraform file is `terraform/web-application-firewall.tf`. It defines a dedicated subnet, a Standard static public IP with DNS label, a WAF policy, Application Gateway WAF_v2, a Log Analytics workspace and diagnostic settings. The gateway is initially created with an empty backend pool; AGIC will later manage the application routing.
+I started with Detection mode to observe which rules were matched before enabling the blocking behavior.
 
-The WAF policy starts in Detection mode to identify possible false positives. I will enable Prevention in the committed Terraform configuration after validating normal traffic and test rule matches. This keeps the final security setting reproducible.
+![Terraform deployment error for the custom rate-limit rule](image-32.png)
 
-Evidence: ![error for ratelimirrule not supported in denmark east in terraform apply](image-32.png)
+*Figure 3 — Deployment error encountered when configuring the rate-limit rule in Denmark East.*
 
-one error i found was the region i am using to deploy the WAF, not support the ratelimit rule is not supported in this region "Denmark East", so the rule that i put to rate limit the /auth path in the SaaS is commented and maybe i can apply in the SaaS code or inside of the ingress "nginx.ingress.kubernetes.io/limit-rps".
+One problem I found during the Terraform apply was that Azure rejected the custom rate-limit rule in my Denmark East deployment. The rule was intended to limit excessive requests to the application's authentication endpoint.
 
-re running the apply, we can create the missings resources and we can ensure this with this output
-![running waf using application-gateway command](image-33.png)
+Instead of migrating the entire environment or spending more time troubleshooting an additional feature, I commented out that rule and continued with the managed WAF rules. This was a scope decision: the main objective of NS-6 was still achievable without the custom rule. I have not established whether the restriction affects every possible WAF configuration in that region.
+
+![Application Gateway status after retrying Terraform](image-33.png)
+
+*Figure 4 — Application Gateway status after retrying the deployment without the unsupported custom rule.*
+
+After adjusting the configuration, I ran the Terraform apply again and checked the Application Gateway status. This confirmed that I could continue with the gateway integration rather than abandon the WAF implementation.
+
+I also inspected the WAF policy using Azure CLI. The initial result was:
+
+```text
+Mode: Detection
+State: Enabled
+ruleSetType: Microsoft_DefaultRuleSet
+ruleSetVersion: 2.2
+ruleGroupOverrides: []
+```
+
+The output also contained `computedDisabledRules`. These are reported by Azure for the effective rule configuration and should not be confused with explicit rule-group overrides. I did not independently verify every individual rule or claim that all signatures in DRS 2.2 are active.
 
 ### 6.3 AKS integration and segmentation
 
-AGIC will be enabled through the existing AKS Terraform resource. The gateway configuration and the WAF policy are managed by Terraform, while AGIC manages routing, backend pools, listeners, probes and Ingress certificates. I will review the lifecycle exclusions and Terraform plan to avoid overwriting the configuration reconciled by AGIC.
+![AGIC running in AKS](image-34.png)
 
-![agic installed and running](image-34.png)
+*Figure 5 — Application Gateway Ingress Controller running inside the existing AKS cluster.*
 
-The existing Cilium policies need an ingress allowance from the gateway subnet on the correct application ports. I will retain the old ingress allowance only during the controlled transition and remove it after the new route works. The application's Services remain ClusterIP; the old public ingress and its Helm installation will be removed from both the running environment and deployment workflow.
+I integrated Application Gateway with AKS using AGIC. I learned that the gateway handles the actual HTTP traffic and WAF inspection, while AGIC manages the routing configuration based on the Kubernetes resources.
 
-Evidence: [insert AKS add-on, NetworkPolicy and backend health results].
+This also introduces an important Terraform consideration: if Terraform and AGIC both manage the same dynamic backend pools, listeners or routing rules, subsequent infrastructure deployments can overwrite controller-managed configuration. The intended ownership is to keep the infrastructure and WAF policy in Terraform while AGIC reconciles the routing. A fresh Terraform plan is still required to demonstrate that there is no unexpected drift.
 
-### 6.4 TLS and application routing
+The existing NS-1 policies need to allow the gateway subnet to access the frontend on port 3000 and the backend on port 8080. Unlike the previous ingress controller, Application Gateway is not a Kubernetes pod, so its subnet CIDR is the appropriate source selector in this design.
 
-The planned ingress is `k8s/ingress.yaml` using the AGIC annotation, the gateway hostname, the TLS secret and HTTP-to-HTTPS redirection. The frontend and API paths are preserved, and AGIC should infer health probes from the existing deployments (`/` for the frontend and `/health` for the backend). I will verify the actual probe configuration and backend health instead of assuming it works.
+The subsequent HTTPS and WAF tests show that the public route can respond. I did not retain a separate backend-health output or a complete post-migration NetworkPolicy test in this document, so I cannot independently confirm both backend pools from this evidence alone.
 
-Certificate keys will not be committed to Git. If I use a lab CA, I will verify the hostname and trust chain with an explicitly trusted CA certificate. This does not provide public CA trust. Record the actual certificate method, validity and renewal limitation here.
+### 6.4 NS6-T03 — TLS and application routing
 
-Evidence: [insert TLS, redirect, routing and healthy backend screenshots].
+I configured the HTTPS entry point using the gateway hostname and a certificate issued by my own ForgeTask Lab CA. This allowed me to verify TLS in a controlled environment without purchasing a domain or relying on a publicly trusted certificate.
+
+![HTTP-to-HTTPS redirection test](image-35.png)
+
+*Figure 6 — Test of redirection from the HTTP entry point to HTTPS.*
+
+The redirection is important because users should access the encrypted entry point rather than send credentials over the original HTTP route. I then tested the HTTPS connection with `curl --cacert`, explicitly trusting my lab CA instead of disabling certificate verification.
+
+```bash
+curl --cacert "$TLS_DIR/ca.crt" -v "https://$APP_HOST/" -o /dev/null
+```
+
+Relevant output from my test:
+
+```text
+SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384
+Server certificate:
+  subject: CN=forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com
+  start date: Dec 2 20:48:56 2026 GMT
+  expire date: Jan 1 20:48:56 2027 GMT
+  issuer: CN=ForgeTask Lab CA
+  subjectAltName: hostname matches
+OpenSSL verify result: 0
+SSL certificate verified via OpenSSL.
+HTTP/1.1 307 Temporary Redirect
+location: /login
+```
+
+The negotiated TLS version was TLS 1.3, the Subject Alternative Name matched the gateway hostname, and OpenSSL verified the certificate against my lab CA. This proves that the client connection was encrypted and that the server certificate was trusted by this testing client.
+
+The HTTP 307 in the HTTPS test is the application's redirect to `/login`, not the HTTP-to-HTTPS redirect itself. It also shows that a normal request reached the application route. A public CA certificate and a renewal process are still required for normal external users. The private certificate keys must remain outside the repository.
 
 ## 7. Security testing
 
 ### NS6-T04 — Detection mode
 
-I will send a harmless SQLi marker and an XSS marker to a non-mutating test URL in my own application. I will use the same markers during Prevention mode and record the time, status code, request URI and WAF rule/action. A successful response in Detection mode does not imply the application is vulnerable; the WAF is deliberately not blocking rule matches.
+I sent controlled XSS and SQL injection marker requests to my own application using a query parameter. I used this approach to trigger WAF inspection without attempting to modify or extract application data.
 
-![sending requests to app](image-36.png)
+![Marker requests sent to ForgeTask in Detection mode](image-36.png)
 
-![azure logs in portal](image-37.png)
+*Figure 7 — Controlled requests used to trigger managed WAF rules in Detection mode.*
 
-we can see the detection from the rules owasp and matched in detection mode
+The objective was not to prove that the backend was vulnerable to SQL injection or XSS. I wanted to check whether the WAF recognized the request patterns and generated security events while it was configured not to block them.
+
+![Detection mode events in Azure Log Analytics](image-37.png)
+
+*Figure 8 — WAF log entries showing managed-rule matches during Detection mode.*
+
+In Azure Log Analytics I could see the rule matches generated by the managed rules. For the SQL injection request, rule `942100` detected the pattern through libinjection. The request accumulated an anomaly score of 5 and the evaluation rule `949110` recorded the detection.
+
+This is why I started in Detection: I could see the effect of the rules before enforcing them. In a production environment, this stage would also require a longer review of legitimate application traffic and possible false positives.
 
 ### NS6-T05 — Prevention mode
 
-After reviewing the Detection logs, I will change the policy to Prevention through Terraform and repeat the same requests, including a benign control. A 403 alone is not proof of WAF enforcement; I will correlate the request with a blocking event in `AGWFirewallLogs`. If a marker does not trigger a rule, I will record it rather than claim a successful block.
+After the Detection test, I switched the WAF to Prevention and repeated the same marker requests. I also sent a normal request as a positive control.
 
-![commands execution](image-39.png)
-first one is xss, second is sql and the third is normal
+![XSS, SQL injection and normal requests in Prevention mode](image-39.png)
 
-![logs with prevention mode](image-38.png)
+*Figure 9 — Comparison of HTTP responses for the XSS marker, SQL injection marker and benign request.*
 
-Test Scenario	Traffic Type	WAF Mode	Request / Payload (RequestUri)	HTTP Status	Log Timestamp (UTC)	Log Action	Rule ID(s)	WAF Rule Message & Anomaly Score	Transaction ID
-Baseline (Legitimate Access)
-	Legitimate	Prevention	GET / (No payload)	307 (Allowed)	N/A	Not in FirewallLogs	None	Clean traffic forwarded to AKS frontend (redirected to /login). Logged only in AGWAccessLogs.	N/A
-SQL Injection Probe (Baseline Run)
-	Malicious (SQLi)	Detection	GET /?ns6probe=1%27+OR+%271%27%3D%271	(Allowed in Detection)	12/2/2026, 10:11:31 PM	Matched → Detected	942100 → 949110	SQL Injection Attack Detected via libinjection (Total Score: 5); logged for visibility without blocking.	362da4b5d0c98d29fd103743b0641f8c
-XSS Attack Probe (Enforcement)
-	Malicious (XSS)	Prevention	GET /?ns6probe=%3Cscript%3Ealert%281%29%3C%2Fscript%3E	403 (Blocked)	12/2/2026, 10:31:45 PM	Matched (x3) → Blocked	941100, 941110, 941160 → 949110	Three XSS rules matched (libinjection, Script Tag Vector, HTML Injection), accumulating Total Score: 15 → Blocked by rule 949110.	5149a836f6de0976855dfa62556b7163
-SQL Injection Probe (Enforcement)
-	Malicious (SQLi)	Prevention	GET /?ns6probe=1%27+OR+%271%27%3D%271	403 (Blocked)	12/2/2026, 10:32:14 PM	Matched → Blocked	942100 → 949110	SQL Injection Attack Detected via libinjection (Total Score: 5) → Blocked at the edge by rule 949110.	d9a0f8179955ee53ae308adbc141299d
+The first two requests returned HTTP 403 while the normal request returned HTTP 307. The normal response is expected because ForgeTask redirects an unauthenticated user to `/login`. This shows that the gateway was not simply rejecting all traffic.
 
+![WAF events and blocking rules in Prevention mode](image-38.png)
 
-### NS6-T06 — Login rate limiting
+*Figure 10 — Log Analytics evidence of the matching rules and the final blocking action.*
 
-Because of the restriction of the Denmark East not pplaied this test, this is planned for furutre implementations and others things
+The HTTP 403 response alone would not have been sufficient to prove WAF enforcement, because the application could also return a 403 for authorization reasons. I correlated the responses with the WAF logs using their timestamps, rule IDs and transaction IDs.
+
+| Scenario | Mode | HTTP result | Rule IDs / action | Anomaly score |
+|---|---|---|---|---:|
+| Normal request `GET /` | Prevention | 307, allowed | No WAF match reported; access log only | — |
+| SQL injection marker | Detection | Allowed; exact status not recorded | 942100 → 949110, Matched → Detected | 5 |
+| XSS marker | Prevention | 403, blocked | 941100, 941110, 941160 → 949110, Matched → Blocked | 15 |
+| SQL injection marker | Prevention | 403, blocked | 942100 → 949110, Matched → Blocked | 5 |
+
+The anomaly score explains why different numbers of rule matches can lead to the same blocking result. In these tests the SQL injection marker matched one rule and reached a score of 5. The XSS marker matched three rules and reached a score of 15. Both were blocked by the final anomaly evaluation rule `949110`.
+
+For reproducibility, I retained the original log correlation details:
+
+| Scenario | Timestamp (UTC, as recorded) | Transaction ID |
+|---|---|---|
+| SQL injection — Detection | 2026-12-02 22:11:31 | `362da4b5d0c98d29fd103743b0641f8c` |
+| XSS — Prevention | 2026-12-02 22:31:45 | `5149a836f6de0976855dfa62556b7163` |
+| SQL injection — Prevention | 2026-12-02 22:32:14 | `d9a0f8179955ee53ae308adbc141299d` |
+
+The successful comparison gives me evidence that the WAF can detect and block the selected malicious patterns while allowing the benign request. It does not prove that every type of attack is blocked or that the application code is secure.
+
+### NS6-T06 — Login rate limiting (deferred)
+
+I did not execute this test because the deployment rejected the intended rate-limit configuration in my region. The custom rule is therefore not part of the validated protection.
+
+A future alternative is to investigate WAF feature availability or add login throttling at the Spring Boot application layer. The previous ingress-nginx rate-limit annotation is not an appropriate solution for the new AGIC ingress. I also need to consider account-based protections and the effect of shared client IP addresses before selecting a threshold.
 
 ### NS6-T07 — WAF bypass
 
-Once the new route works, I will remove the old ingress-nginx deployment and public LoadBalancer service. I will repeat an external request to the previously recorded public IP and inspect all public application services and ingress objects. A failed request alone is not sufficient; I will also verify that the old application route was removed. The AKS outbound public IP and administrative API endpoint are separate concerns and will not be removed blindly.
+![Comparison of the new gateway and previous public ingress IP](image-40.png)
 
-![old ip not function and new one works](image-40.png)
-we can see the first row is our WAF,
+*Figure 11 — External connectivity comparison between the new WAF route and the old public IP.*
 
-### NS6-T09 — Reproducibility
+After migrating to Application Gateway, I tested the new gateway and the previously recorded public IP. The first result corresponds to the WAF entry point; my recorded comparison shows that the new route works while the old IP no longer serves the application.
 
-I will update `deploy-app.yml` to stop installing ingress-nginx, apply the new Ingress and policies, check that the TLS secret exists and report the HTTPS hostname. The private key remains outside Git; a fresh cluster requires an authorized certificate provisioning procedure. I will run the deployment workflow and inspect a new Terraform plan for unexpected changes after AGIC reconciliation.
+This test is important because deploying a WAF would not be sufficient if users could still access ForgeTask directly through the old ingress and avoid inspection. It provides evidence for removal of the tested public path. A complete inventory of public LoadBalancer/NodePort services and ingress resources is still needed to exclude every alternative path. The AKS API and outbound public IP are separate resources and should not be removed as part of this test.
 
-Evidence: [insert workflow run link, Terraform plan and post-deployment checks].
+### NS6-T09 — Reproducibility and CI/CD
+
+![Successful deployment workflow with the new HTTPS URL](image-42.png)
+
+*Figure 12 — CI/CD execution reporting the new secure application URL.*
+
+I adapted the deployment workflow to use the new application entry point. The successful workflow recorded the following URL:
+
+```text
+Application URL: https://forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com
+```
+
+This is useful evidence that the workflow can deploy using the new configuration. It does not by itself prove that a new cluster can recreate its TLS secret, that all old ingress resources are absent, or that Terraform has no drift after AGIC reconciliation. These remain separate checks.
 
 ## 8. Validation summary
 
-| Test | Result | Evidence |
+| Test | Actual result | Evidence / limitation |
 |---|---|---|
-| NS6-T01 | Pending | — |
-| NS6-T02 | Pending | — |
-"az network application-gateway waf-policy show \
-  -g "$RG" \
-  -n "$WAF" \
-  --query '{
-    Mode:policySettings.mode,
-    State:policySettings.state,
-    Rules:managedRules.managedRuleSets
-  }' \
-  -o json
-{
-  "Mode": "Detection",
-  "Rules": [
-    {
-      "computedDisabledRules": [
-        {
-          "ruleGroupName": "RFI",
-          "rules": [
-            931100,
-            931130
-          ]
-        },
-        {
-          "ruleGroupName": "PHP",
-          "rules": [
-            933151
-          ]
-        },
-        {
-          "ruleGroupName": "XSS",
-          "rules": [
-            941101,
-            941120,
-            941150,
-            941320,
-            941330,
-            941340,
-            941380
-          ]
-        },
-        {
-          "ruleGroupName": "SQLI",
-          "rules": [
-            942110,
-            942120,
-            942150,
-            942180,
-            942200,
-            942210,
-            942260,
-            942300,
-            942310,
-            942330,
-            942340,
-            942361,
-            942370,
-            942380,
-            942390,
-            942400,
-            942410,
-            942430,
-            942440,
-            942450,
-            942470,
-            942480,
-            942510
-          ]
-        },
-        {
-          "ruleGroupName": "JAVA",
-          "rules": [
-            944200,
-            944210,
-            944240,
-            944250
-          ]
-        },
-        {
-          "ruleGroupName": "PROTOCOL-ATTACK",
-          "rules": [
-            921151,
-            921422
-          ]
-        },
-        {
-          "ruleGroupName": "PROTOCOL-ENFORCEMENT",
-          "rules": [
-            920121,
-            920200,
-            920201,
-            920230,
-            920271,
-            920300,
-            920320,
-            920341,
-            920420
-          ]
-        },
-        {
-          "ruleGroupName": "MS-ThreatIntel-WebShells",
-          "rules": [
-            99005002,
-            99005003,
-            99005004,
-            99005005,
-            99005006
-          ]
-        },
-        {
-          "ruleGroupName": "MS-ThreatIntel-AppSec",
-          "rules": [
-            99030001,
-            99030002,
-            99030003,
-            99030004,
-            99030005,
-            99030006
-          ]
-        },
-        {
-          "ruleGroupName": "MS-ThreatIntel-CVEs",
-          "rules": [
-            99001001,
-            99001002,
-            99001003,
-            99001004,
-            99001005,
-            99001006,
-            99001007,
-            99001008,
-            99001009,
-            99001010,
-            99001011,
-            99001012,
-            99001013,
-            99001014,
-            99001015,
-            99001016,
-            99001017,
-            99001019
-          ]
-        },
-        {
-          "ruleGroupName": "MS-ThreatIntel-SQLI",
-          "rules": [
-            99031001,
-            99031002,
-            99031003,
-            99031004,
-            99031005,
-            99031006
-          ]
-        },
-        {
-          "ruleGroupName": "MS-ThreatIntel-XSS",
-          "rules": [
-            99032002
-          ]
-        }
-      ],
-      "ruleGroupOverrides": [],
-      "ruleSetType": "Microsoft_DefaultRuleSet",
-      "ruleSetVersion": "2.2"
-    }
-  ],
-  "State": "Enabled"
-}"
-| NS6-T03 | Pending | — |
-![https redirection](image-35.png)
-"❯ curl --cacert "$TLS_DIR/ca.crt" \
-  -v "https://$APP_HOST/" \
-  -o /dev/null
-* Host forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com:443 was resolved.
-* IPv6: (none)
-* IPv4: 9.205.251.58
-*   Trying 9.205.251.58:443...
-* ALPN: curl offers h2,http/1.1
-} [5 bytes data]
-* TLSv1.3 (OUT), TLS handshake, Client hello (1):
-} [1638 bytes data]
-* SSL Trust Anchors:
-*   CAfile: /home/varfmx21/.forgetask-ns6-tls/ca.crt
-{ [5 bytes data]
-* TLSv1.3 (IN), TLS handshake, Server hello (2):
-{ [122 bytes data]
-* TLSv1.3 (IN), TLS change cipher, Change cipher spec (1):
-{ [1 bytes data]
-* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
-{ [25 bytes data]
-* TLSv1.3 (IN), TLS handshake, Certificate (11):
-{ [1005 bytes data]
-* TLSv1.3 (IN), TLS handshake, CERT verify (15):
-{ [264 bytes data]
-* TLSv1.3 (IN), TLS handshake, Finished (20):
-{ [52 bytes data]
-* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):
-} [1 bytes data]
-* TLSv1.3 (OUT), TLS handshake, Finished (20):
-} [52 bytes data]
-* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / x25519 / RSASSA-PSS
-* ALPN: server accepted http/1.1
-* Server certificate:
-*   subject: CN=forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com
-*   start date: Dec  2 20:48:56 2026 GMT
-*   expire date: Jan  1 20:48:56 2027 GMT
-*   issuer: CN=ForgeTask Lab CA
-*   Certificate level 0: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
-*   Certificate level 1: Public key type RSA (3072/128 Bits/secBits), signed using sha256WithRSAEncryption
-*   subjectAltName: "forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com" matches cert's "forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com"
-* OpenSSL verify result: 0
-* SSL certificate verified via OpenSSL.
-* Established connection to forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com (9.205.251.58 port 443) from 192.168.4.141 port 44936 
-  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current
-                                 Dload  Upload  Total   Spent   Left   Speed
-  0      0   0      0   0      0      0      0                              0* using HTTP/1.x
-} [5 bytes data]
-> GET / HTTP/1.1
-> Host: forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com
-> User-Agent: curl/8.23.0
-> Accept: */*
-> 
-* Request completely sent off
-{ [5 bytes data]
-* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
-{ [313 bytes data]
-* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
-{ [313 bytes data]
-< HTTP/1.1 307 Temporary Redirect
-< Date: Wed, 02 Dec 2026 22:09:40 GMT
-< Transfer-Encoding: chunked
-< Connection: keep-alive
-< location: /login
-< 
-{ [16 bytes data]
-100      6   0      6   0      0     67      0                              0
-* Connection #0 to host forgetask-waf-w9lsxv.denmarkeast.cloudapp.azure.com:443 left intact"
-| NS6-T04 | Pending | — |
-| NS6-T05 | Pending | — |
-| NS6-T06 | Pending | — |
-| NS6-T07 | Pending | — |
-| NS6-T09 | Pending | — |
+| NS6-T01 | Completed | Figure 2: original ingress and policies identified |
+| NS6-T02 | Implemented; partially validated | Figures 3–5 and policy output; independent health of both backend pools not recorded |
+| NS6-T03 | Passed within lab scope | Figure 6 and curl output: redirection and verified TLS 1.3 using the lab CA; HTTPS returned 307 |
+| NS6-T04 | Passed | Figures 7–8: managed-rule detection recorded |
+| NS6-T05 | Passed | Figures 9–10: XSS and SQLi blocked, benign request allowed, log correlation recorded |
+| NS6-T06 | Deferred | Figure 3: deployment rejected the intended rate-limit rule |
+| NS6-T07 | Tested, limited coverage | Figure 11: old IP comparison; comprehensive public service inventory not retained |
+| NS6-T08 | Not fully evidenced | Full signup/login/logout, fresh CSI mount and NS-1/NS-2 regression not recorded for this iteration |
+| NS6-T09 | Partially validated | Figure 12: successful workflow; no fresh drift-free plan or clean-cluster recreation evidence |
+
+The main security objective of NS-6 is implemented for the tested application path. I did not mark tests without sufficient evidence as passed. The remaining checks can be included in the final security validation phase rather than repeating the entire implementation.
 
 ## 9. Residual risks and operational considerations
 
-- A WAF reduces exposure to known request patterns but does not fix vulnerabilities in ForgeTask, including broken authorization, insecure business logic or unpatched dependencies. It cannot guarantee that every malicious request is detected.
-- Client-to-gateway TLS does not encrypt the internal HTTP hops. End-to-end TLS is deferred and must be considered before production use.
-- A lab CA is not publicly trusted. Certificate expiry, renewal and private-key storage require a documented process. A production deployment needs a trusted certificate and managed renewal.
-- Rate limiting is approximate and IP-based; shared NAT may cause false positives, while distributed attackers can use multiple source IPs. Login throttling and MFA remain complementary controls.
-- The current scope does not include full DDoS protection, all system namespaces, or the AKS management API. The previous NS-1/NS-2 residual risks still apply.
-- Gateway and logs generate costs. I will stop the gateway between authorized test sessions, verify its operational state and keep in mind that independent resources such as public IPs, DNS, storage and log ingestion may still incur charges. This reduces unnecessary cloud consumption but means the lab is not continuously available.
-- WAF logs may include request details. I will use synthetic data, restrict log access, avoid publishing sensitive fields and configure masking/retention where needed. Log retention is initially 30 days.
-- A gateway-only change is not proof of MCSB compliance. The residual likelihood and impact of the relevant BoK risks must be reassessed against the original matrix after testing.
+- **Application security:** The WAF reduces exposure to known request patterns but does not fix broken authorization, insecure business logic, or vulnerable dependencies. Secure coding and vulnerability management are still necessary.
+- **Rate limiting:** The intended login rate-limit rule was not deployed. Automated login abuse remains a risk and requires a separate mitigation; MFA and account-based throttling can complement the WAF.
+- **TLS:** Only client-to-gateway TLS has been demonstrated. The internal HTTP hops are not encrypted in this design. The lab CA is not publicly trusted, and the server certificate expires on 1 January 2027. Certificate renewal and private-key protection need an operational procedure.
+- **Network and bypass coverage:** The old ingress IP was tested, but complete public entry-point enumeration and regression of NS-1 and NS-2 remain to be evidenced. Full DDoS protection and AKS management-plane restrictions are outside this iteration.
+- **WAF tuning:** Two attack markers and one benign request are not enough to determine the overall false-positive or false-negative rate. Further testing and controlled tuning are required.
+- **Reproducibility:** A successful deployment workflow does not guarantee a clean Terraform plan or automated certificate provisioning. The ownership boundary between Terraform and AGIC needs continued review.
+- **Cost and sustainability:** My operating strategy is to stop the gateway between authorized testing sessions and verify its state. Independent resources and log ingestion may still generate charges. This reduces unnecessary cloud consumption, but the lab is not continuously available.
+- **Privacy:** WAF logs can contain request details. Testing should use synthetic data, and log access, masking and retention need to be reviewed. The proposed retention is 30 days; I did not record an independent retention verification here.
+
+R-01 and R-09 have been mitigated for the tested request patterns, but their residual likelihood and impact must still be reassessed against the original BoK risk matrix. I do not consider the residual risk to be zero.
 
 ## 10. Learning reflection and implementation time
 
-**LO3 — Security Specialist:** I will explain how Layer 7 inspection differs from NSG filtering, how a reverse proxy terminates TLS, how AGIC discovers pod endpoints, how managed and custom WAF rules work, and why Detection mode and Prevention mode have different security effects. My evidence will include actual policy configuration, backend health, TLS validation and correlated WAF logs.
+**LO3 — Security Specialist:** Through this implementation I learned the difference between filtering at the network layer and inspecting at the application layer. The NSG and Cilium policies I implemented before control which connections are allowed, while the WAF analyzes HTTP requests. I also learned how TLS termination works, how AGIC interacts with the gateway, and how managed rules use anomaly scoring. The most useful evidence for me was comparing Detection with Prevention and confirming the reason for the HTTP 403 in the firewall logs.
 
-**LO4 — Professional standard:** I will justify the selected WAF against the alternatives and student subscription restrictions, explain why I staged the migration, demonstrate positive and negative tests with comparable inputs, distinguish WAF blocking from application errors, and document false positives, operational costs, privacy considerations and residual risks. I will revise this reflection using my own observations after the implementation.
+**LO4 — Professional standard:** I selected a solution based on my original security design, existing infrastructure and the Azure for Students limitations. When the custom rate-limit configuration failed, I adjusted the scope instead of replacing the environment for an additional feature. I used the same markers and a benign control to evaluate the WAF and correlated the results with the logs. This helped me distinguish a functional deployment from a validated security control. I also identified the limitations of a lab certificate, the cost of operating the gateway and the tests that still need to be completed.
 
-| **Total** | **5**  jhours| |
+| Activity | Actual time |
+|---|---:|
+| Research, design, implementation and troubleshooting (combined) | 6 hours |
+| **Total** | **6 hours** |
+
+I recorded six hours in total. I did not measure the individual activities separately, so I do not assign an estimated breakdown as actual time.
 
 ## 11. Official references
 
