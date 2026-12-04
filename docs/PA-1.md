@@ -145,19 +145,48 @@ but this not ensure that have minnimun privilieged
 
 Run the negative checks as the deployment identity in its own trusted GitHub job, not from my local Owner session. Test read access to an existing unrelated resource group and the state container using Azure AD authentication. Expect explicit authorization failures rather than DNS errors or missing resources. Query effective ARM permissions and check that role assignment writes are not granted; do not create an actual privileged role assignment merely to test denial. Record any unexpected allowed access as a failure and investigate.
 
-Actual results: [pending].
+      - name: PA-1 negative access tests
+        run: |
+          echo "Test 1: Access to unrelated resource group"
+
+          if az group show \
+            -n rg-poc-security \
+            --query name -o tsv; then
+            echo "FAIL: Unexpected access"
+            exit 1
+          else
+            echo "Inspect error to confirm authorization denial"
+          fi
+
+          echo "Test 2: Access to Terraform State"
+
+          if az storage blob list \
+            --account-name sttfstate85923269 \
+            --container-name tfstate \
+            --auth-mode login \
+            --num-results 1 \
+            --query "length(@)" \
+            -o tsv; then
+            echo "FAIL: Unexpected state access"
+            exit 1
+          else
+            echo "Inspect error to confirm authorization denial"
+          fi
+
+
+![error expected](image-47.png)
+this came up with the errors expected that they dont have acces outside this scope.
+
 
 ### PA1-T06/T07 — Legacy access and untrusted code
 
 Inspect the old service principal's remaining role assignments, confirm no active workflow uses its client ID, and verify that pull requests use no Azure credentials or remote state. Record the branch restrictions of both GitHub environments.
 
-Actual results: [pending].
+![permission of owner and admin (me)](image-49.png)
 
-### PA1-T08 — Regression
+then i run this same command inside the cicd to show the permissions
 
-Verify the human administrator retains authorized access, the power workflow can report AKS status, and ForgeTask works over HTTPS using synthetic data. Check that the existing WAF and private access controls are intact. Do not treat successful Azure login alone as a successful deployment.
 
-Actual results: [pending].
 
 ## 8. Validation summary
 
