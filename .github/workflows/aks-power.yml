@@ -1,4 +1,4 @@
-name: aks-power (stop / start / status)
+name: infra-power (stop / start / status)
 
 on:
   workflow_dispatch:
@@ -16,22 +16,56 @@ permissions:
 env:
   RG: rg-forgetask-baseline
   AKS: aks-forgetask-baseline
+  AGW: agw-forgetask-waf
+  DB: psql-forgetask-w9lsxv
 
 jobs:
   power:
+    if: github.ref == 'refs/heads/main'
+    environment: infrastructure
     runs-on: ubuntu-latest
     steps:
       - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-id: ${{ secrets.AZURE_INFRA_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Run action
         run: |
           case "${{ inputs.action }}" in
-            stop)   az aks stop   -g "$RG" -n "$AKS" ;;
-            start)  az aks start  -g "$RG" -n "$AKS" ;;
-            status) az aks show   -g "$RG" -n "$AKS" --query "powerState.code" -o tsv ;;
+            stop)
+              echo "1/3 Deteniendo Application Gateway..."
+              az network application-gateway stop -g "$RG" -n "$AGW"
+              
+              echo "2/3 Deteniendo AKS..."
+              az aks stop -g "$RG" -n "$AKS"
+              
+              echo "3/3 Deteniendo PostgreSQL Flexible Server..."
+              az postgres flexible-server stop -g "$RG" -n "$DB"
+              ;;
+              
+            start)
+              echo "1/3 Iniciando PostgreSQL Flexible Server..."
+              az postgres flexible-server start -g "$RG" -n "$DB"
+              
+              echo "2/3 Iniciando AKS..."
+              az aks start -g "$RG" -n "$AKS"
+              
+              echo "3/3 Iniciando Application Gateway..."
+              az network application-gateway start -g "$RG" -n "$AGW"
+              ;;
+              
+            status)
+              echo "=== Estado de los recursos ==="
+              echo -n "App Gateway: "
+              az network application-gateway show -g "$RG" -n "$AGW" --query "operationalState" -o tsv
+              
+              echo -n "AKS:         "
+              az aks show -g "$RG" -n "$AKS" --query "powerState.code" -o tsv
+              
+              echo -n "PostgreSQL:  "
+              az postgres flexible-server show -g "$RG" -n "$DB" --query "state" -o tsv
+              ;;
           esac
