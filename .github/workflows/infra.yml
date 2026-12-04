@@ -1,3 +1,4 @@
+
 name: infra (terraform)
 
 on:
@@ -9,53 +10,74 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "apply or destroy"
+        description: "Terraform operation"
         type: choice
-        options: [apply, destroy]
-        default: apply
+        options: [plan, apply]
+        default: plan
 
 permissions:
-  id-token: write
   contents: read
 
-env:
-  ARM_USE_OIDC: "true"
-  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-  TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-  TF_VAR_db_admin_password: ${{ secrets.DB_PASSWORD }}
+concurrency:
+  group: forgetask-terraform
+  cancel-in-progress: false
 
 jobs:
-  terraform:
+  validate:
     runs-on: ubuntu-latest
+
     defaults:
       run:
         working-directory: terraform
+
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
 
       - name: Format check
-        run: terraform fmt -recursive
+        run: terraform fmt -check -recursive
 
-      - name: Init (remote state in Azure Storage)
+      - name: Init without remote backend
+        run: terraform init -backend=false
+
+      - name: Validate
+        run: terraform validate
+
+  terraform:
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    environment: infrastructure
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_INFRA_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_db_admin_password: ${{ secrets.DB_PASSWORD }}
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Init remote state
         run: >
           terraform init
           -backend-config="resource_group_name=${{ secrets.TFSTATE_RG }}"
           -backend-config="storage_account_name=${{ secrets.TFSTATE_SA }}"
 
-      - name: Validate
-        run: terraform validate
-
       - name: Plan
-        if: github.event.inputs.action != 'destroy'
         run: terraform plan -out=tfplan
 
-      - name: Apply
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event.inputs.action == 'apply'
-        run: terraform apply -auto-approve tfplan
-
-      - name: Destroy
-        if: github.event.inputs.action == 'destroy'
-        run: terraform destroy -auto-approve
+      - name: Apply reviewed changes
+        if: github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+        run: terraform apply tfplan
