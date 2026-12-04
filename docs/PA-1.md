@@ -131,7 +131,11 @@ Run infrastructure plan and application deployment under the respective OIDC ide
 
 **When setting up OIDC federation between GitHub Actions and Azure (Workload Identity Federation), the workflow failed with error AADSTS700213 because the subject registered in the Managed Identity was truncated (nvironment:infrastructure) and did not match the actual token claim sent by GitHub (repo:varfmx21@149252199/azure-iac@1435885643:environment:infrastructure). This happened because running $SUBJ_BASE:environment:infrastructure without curly braces caused the shell (Zsh) to interpret :e as a file-extension expansion modifier, stripping out the variable's value. It was resolved by updating the federated credentials via Azure CLI while explicitly delimiting the variable with braces (${SUBJ_BASE}:environment:...).
 
-Actual results: [pending].
+
+
+![cicd pipeline plan no changes](image-44.png)
+but this not ensure that have minnimun privilieged
+
 
 ### PA1-T05 — Negative controls
 
