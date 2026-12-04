@@ -21,7 +21,7 @@ env:
 
 jobs:
   deploy:
-    if: github.ref == 'ref/heads/main'
+    if: github.ref == 'refs/heads/main'
     environment: application
     runs-on: ubuntu-latest
     steps:
