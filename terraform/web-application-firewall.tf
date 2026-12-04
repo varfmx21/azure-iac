@@ -151,6 +151,7 @@ resource "azurerm_application_gateway" "waf" {
       rewrite_rule_set,
       ssl_certificate,
       url_path_map,
+      tag,
     ]
   }
 }
