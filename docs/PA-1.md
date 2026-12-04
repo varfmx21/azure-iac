@@ -129,6 +129,8 @@ Actual results: baseline observed; new identities pending. Record role names, sc
 
 Run infrastructure plan and application deployment under the respective OIDC identities. Verify Terraform uses the original state, the application rollout succeeds, and the HTTPS endpoint is functional. Verify the gateway and private data paths remain configured. A no-change plan proves read/refresh capability, not all future write operations.
 
+**When setting up OIDC federation between GitHub Actions and Azure (Workload Identity Federation), the workflow failed with error AADSTS700213 because the subject registered in the Managed Identity was truncated (nvironment:infrastructure) and did not match the actual token claim sent by GitHub (repo:varfmx21@149252199/azure-iac@1435885643:environment:infrastructure). This happened because running $SUBJ_BASE:environment:infrastructure without curly braces caused the shell (Zsh) to interpret :e as a file-extension expansion modifier, stripping out the variable's value. It was resolved by updating the federated credentials via Azure CLI while explicitly delimiting the variable with braces (${SUBJ_BASE}:environment:...).
+
 Actual results: [pending].
 
 ### PA1-T05 — Negative controls
