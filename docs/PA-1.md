@@ -136,6 +136,10 @@ Run infrastructure plan and application deployment under the respective OIDC ide
 ![cicd pipeline plan no changes](image-44.png)
 but this not ensure that have minnimun privilieged
 
+![ci cd images creation and deploy working eith new permissions boundaries](image-45.png)
+
+![login succesfully normal](image-46.png)
+
 
 ### PA1-T05 — Negative controls
 
