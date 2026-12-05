@@ -1,0 +1,16 @@
+# Optional ACNS flow logging. Requires supported AKS >=1.36, Cilium and ACNS.
+# Server-side dry-run before applying. This is a logging CRD, not a network policy.
+apiVersion: acn.azure.com/v1alpha1
+kind: ContainerNetworkLog
+metadata:
+  name: forgetask-hacking-week
+spec:
+  includefilters:
+    - name: from-forgetask
+      from:
+        namespacedPod: ["forgetask/"]
+      verdict: [forwarded, dropped]
+    - name: to-forgetask
+      to:
+        namespacedPod: ["forgetask/"]
+      verdict: [forwarded, dropped]

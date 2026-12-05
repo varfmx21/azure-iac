@@ -1,0 +1,54 @@
+// Run each query separately in its receiving workspace. Tables appear after ingestion.
+// 1. WAF blocks. Distinct transactions, not individual rule matches.
+AGWFirewallLogs
+| where TimeGenerated > ago(1h)
+| where Action =~ "Blocked"
+| summarize BlockedRequests=dcount(TransactionId) by bin(TimeGenerated, 5m), ClientIp
+| order by TimeGenerated desc
+
+// 2. Availability / HTTP errors. 403 alone does not establish a WAF block.
+AGWAccessLogs
+| where TimeGenerated > ago(1h)
+| summarize Requests=count(), ServerErrors=countif(HttpStatus >= 500), Forbidden=countif(HttpStatus == 403) by bin(TimeGenerated, 5m)
+| order by TimeGenerated desc
+
+// 3. Correlate a WAF event to the gateway response without publishing payloads.
+AGWFirewallLogs
+| where TimeGenerated > ago(1h) and Action =~ "Blocked"
+| project WafTime=TimeGenerated, TransactionId, ClientIp, RuleId, Action
+| join kind=inner (AGWAccessLogs | where TimeGenerated > ago(1h) | project AccessTime=TimeGenerated, TransactionId, HttpStatus, ServerRouted) on TransactionId
+| order by WafTime desc
+
+// 4. AKS admin audit. No request/response body projection.
+AKSAuditAdmin
+| where TimeGenerated > ago(1h)
+| extend Namespace=tostring(ObjectRef.namespace), Resource=tostring(ObjectRef.resource), Subresource=tostring(ObjectRef.subresource), Actor=tostring(User.username), Code=toint(ResponseStatus.code)
+| where Namespace == "forgetask" or Resource in ("clusterrolebindings", "roles", "rolebindings", "clusterroles", "networkpolicies", "secrets") or Subresource in ("exec", "portforward")
+| project TimeGenerated, Actor, Verb, Namespace, Resource, Subresource, Code, AuditId
+| order by TimeGenerated desc
+
+// 5. Key Vault metadata. Inspect schema and avoid secret values.
+AZKVAuditLogs
+| where TimeGenerated > ago(1h)
+| summarize Events=count() by OperationName, ResultType, bin(TimeGenerated, 5m)
+| order by TimeGenerated desc
+
+// 6. Traffic Analytics: optional supported workspace only.
+NTANetAnalytics
+| where TimeGenerated > ago(2h)
+| where FlowStatus == "D" or DestIp in ("10.10.2.4", "10.10.2.5")
+| project TimeGenerated, SrcIp, DestIp, DestPort, FlowStatus
+| order by TimeGenerated desc
+
+// 7. ACNS: optional; requires flow logging and forwarding verified.
+ContainerNetworkLogs
+| where TimeGenerated > ago(30m)
+| where SourceNamespace == "forgetask" or DestinationNamespace == "forgetask"
+| project TimeGenerated, SourceNamespace, SourceWorkloads, DestinationNamespace, DestinationWorkloads, Verdict, Layer4
+| order by TimeGenerated desc
+
+// 8. Ingestion budget and visibility by table.
+Usage
+| where TimeGenerated > ago(24h) and IsBillable == true
+| summarize IngestedMB=sum(Quantity) by DataType
+| order by IngestedMB desc
