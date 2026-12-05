@@ -4,14 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "What to do with the AKS cluster"
+        description: "ForgeTask power operation (non-destructive)"
         type: choice
-        options: [stop, start, status]
-        default: stop
+        options: [status, stop, start]
+        default: status
 
 permissions:
   id-token: write
   contents: read
+
+# Same concurrency group as infra.yml: do not run power and Terraform together.
+concurrency:
+  group: forgetask-terraform
+  cancel-in-progress: false
 
 env:
   RG: rg-forgetask-baseline
@@ -24,167 +29,18 @@ jobs:
     if: github.ref == 'refs/heads/main'
     environment: infrastructure
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
+      - uses: actions/checkout@v4
       - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_INFRA_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      
-      - name: Run action
+      - name: Run power operation
         shell: bash
-        run: |
-          set -euo pipefail
-
-          wait_for_state() {
-            local expected="$1"
-            shift
-
-            for attempt in $(seq 1 60); do
-              local current
-              current=$("$@")
-
-              echo "Current: $current | Expected: $expected"
-
-              if [[ "$current" == "$expected" ]]; then
-                return 0
-              fi
-
-              sleep 15
-            done
-
-            echo "ERROR: Resource did not reach expected state"
-            return 1
-          }
-
-          case "${{ inputs.action }}" in
-            start)
-              echo "1/4 Starting PostgreSQL..."
-
-              az postgres flexible-server start \
-                -g "$RG" -n "$DB"
-
-              wait_for_state Ready \
-                az postgres flexible-server show \
-                -g "$RG" -n "$DB" \
-                --query state -o tsv
-
-              echo "2/4 Starting Application Gateway..."
-
-              az network application-gateway start \
-                -g "$RG" -n "$AGW"
-
-              wait_for_state Running \
-                az network application-gateway show \
-                -g "$RG" -n "$AGW" \
-                --query operationalState -o tsv
-
-              wait_for_state Succeeded \
-                az network application-gateway show \
-                -g "$RG" -n "$AGW" \
-                --query provisioningState -o tsv
-
-              echo "3/4 Starting AKS..."
-
-              az aks start -g "$RG" -n "$AKS"
-
-              wait_for_state Running \
-                az aks show \
-                -g "$RG" -n "$AKS" \
-                --query powerState.code -o tsv
-
-              wait_for_state Succeeded \
-                az aks show \
-                -g "$RG" -n "$AKS" \
-                --query provisioningState -o tsv
-
-              echo "4/4 Validating application backend health..."
-
-              HEALTHY=false
-
-              for attempt in $(seq 1 60); do
-                HEALTH=$(az network application-gateway \
-                  show-backend-health \
-                  -g "$RG" -n "$AGW" -o json)
-
-                if echo "$HEALTH" | jq -e '
-                  [
-                    .backendAddressPools[]
-                    .backendHttpSettingsCollection[]
-                    | select(any(.servers[]?; .health == "Healthy"))
-                    | .backendHttpSettings.id
-                  ] as $healthy
-                  | ($healthy | any(contains("forgetask-service-8080")))
-                  and
-                  ($healthy | any(contains("forgetask-frontend-service-3000")))
-                ' > /dev/null; then
-                  HEALTHY=true
-                  break
-                fi
-
-                echo "Waiting for healthy application backends..."
-                sleep 15
-              done
-
-              if [[ "$HEALTHY" != "true" ]]; then
-                echo "ERROR: Application backends are not healthy"
-                exit 1
-              fi
-
-              echo "SUCCESS: Infrastructure and backends are ready."
-              ;;
-
-            stop)
-              echo "1/3 Stopping AKS and AGIC..."
-
-              az aks stop -g "$RG" -n "$AKS"
-
-              wait_for_state Stopped \
-                az aks show \
-                -g "$RG" -n "$AKS" \
-                --query powerState.code -o tsv
-
-              echo "2/3 Stopping Application Gateway..."
-
-              az network application-gateway stop \
-                -g "$RG" -n "$AGW"
-
-              wait_for_state Stopped \
-                az network application-gateway show \
-                -g "$RG" -n "$AGW" \
-                --query operationalState -o tsv
-
-              echo "3/3 Stopping PostgreSQL..."
-
-              az postgres flexible-server stop \
-                -g "$RG" -n "$DB"
-
-              wait_for_state Stopped \
-                az postgres flexible-server show \
-                -g "$RG" -n "$DB" \
-                --query state -o tsv
-
-              echo "SUCCESS: Infrastructure stopped."
-              ;;
-
-            status)
-              echo "=== Infrastructure status ==="
-
-              echo -n "Application Gateway: "
-              az network application-gateway show \
-                -g "$RG" -n "$AGW" \
-                --query operationalState -o tsv
-
-              echo -n "AKS: "
-              az aks show \
-                -g "$RG" -n "$AKS" \
-                --query powerState.code -o tsv
-
-              echo -n "PostgreSQL: "
-              az postgres flexible-server show \
-                -g "$RG" -n "$DB" \
-                --query state -o tsv
-              ;;
-          esac
+        env:
+          EXPECTED_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          POWER_ACTION: ${{ inputs.action }}
+        run: bash scripts/infra-power.sh "$POWER_ACTION"

@@ -56,16 +56,18 @@ resource "azurerm_kubernetes_cluster" "aks" {
   azure_policy_enabled = true
 
   default_node_pool {
-    name           = "system"
+    name           = "sysf4"
     node_count     = var.node_count
     vm_size        = var.node_vm_size
     vnet_subnet_id = azurerm_subnet.aks.id
     zones          = length(var.zones) > 0 ? var.zones : null
+    max_pods       = 50
 
     upgrade_settings {
       drain_timeout_in_minutes      = 0
       max_surge                     = "10%"
       node_soak_duration_in_minutes = 0
+      undrainable_node_behavior     = "Schedule"
     }
 
   }
@@ -74,12 +76,22 @@ resource "azurerm_kubernetes_cluster" "aks" {
     type = "SystemAssigned"
   }
 
+  oms_agent {
+    log_analytics_workspace_id      = azurerm_log_analytics_workspace.security.id
+    msi_auth_for_monitoring_enabled = true
+  }
+
   network_profile {
     network_plugin     = "azure"
     network_data_plane = "cilium"
     network_policy     = "cilium"
     service_cidr       = "10.20.0.0/16"
     dns_service_ip     = "10.20.0.10"
+
+    advanced_networking {
+      observability_enabled = true
+      security_enabled      = true
+    }
   }
 
   oidc_issuer_enabled       = true
